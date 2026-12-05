@@ -22,6 +22,8 @@ const deleteStudentDialog = document.querySelector("#delete-student-dialog");
 const editNoticeDialog = document.querySelector("#edit-notice-dialog");
 const confirmDialog = document.querySelector("#confirm-dialog");
 const alarmDialog = document.querySelector("#alarm-dialog");
+const alarmSettingsDialog = document.querySelector("#alarm-settings-dialog");
+const addAlarmDialog = document.querySelector("#add-alarm-dialog");
 const noticeForm = document.querySelector("#notice-form");
 const studentForm = document.querySelector("#student-form");
 const toast = document.querySelector("#toast");
@@ -384,12 +386,154 @@ function resolveConfirm(value) {
   if (resolver) resolver(value);
 }
 
-// 图片要求：定时语音提醒（周一/二/四 21:52，周三/五 20:02）。
-const ALARM_RULES = [
-  { days: [1, 2, 4], hour: 21, minute: 52 },
-  { days: [3, 5], hour: 20, minute: 2 }
+// 定时语音提醒：默认沿用周一/二/四 21:52、周三/五 20:02，可在「定时提醒」里增删。
+const ALARM_STORAGE_KEY = "srbf-alarm-rules-v1";
+const WEEK_DAY_NAMES = ["日", "一", "二", "三", "四", "五", "六"];
+const DEFAULT_ALARM_RULES = [
+  { id: "default-2152", time: "21:52", days: [1, 2, 4] },
+  { id: "default-2002", time: "20:02", days: [3, 5] }
 ];
+let alarmRules = loadAlarmRules();
+let alarmDeleteMode = false;
+let addAlarmDays = new Set([1, 2, 3, 4, 5]);
 let lastAlarmKey = "";
+
+function loadAlarmRules() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(ALARM_STORAGE_KEY) || "null");
+    if (Array.isArray(saved)) {
+      return saved.filter((rule) => /^\d{2}:\d{2}$/.test(rule.time) && Array.isArray(rule.days));
+    }
+  } catch (error) {
+    console.error("Could not read alarm rules.", error);
+  }
+  return DEFAULT_ALARM_RULES.map((rule) => ({ ...rule, days: [...rule.days] }));
+}
+
+function saveAlarmRules() {
+  localStorage.setItem(ALARM_STORAGE_KEY, JSON.stringify(alarmRules));
+}
+
+function formatAlarmDays(days) {
+  const sorted = [...days].sort((a, b) => a - b);
+  if (sorted.length === 7) return "每天";
+  if (sorted.join(",") === "1,2,3,4,5") return "工作日";
+  if (sorted.join(",") === "0,6") return "周末";
+  return sorted.map((day) => `周${WEEK_DAY_NAMES[day]}`).join("、");
+}
+
+function getNextAlarmText() {
+  if (alarmRules.length === 0) return "还没有设置提醒";
+  const now = new Date();
+  const candidates = [];
+  for (let offset = 0; offset < 8; offset++) {
+    const date = new Date(now);
+    date.setDate(now.getDate() + offset);
+    alarmRules.forEach((rule) => {
+      if (!rule.days.includes(date.getDay())) return;
+      const [hour, minute] = rule.time.split(":").map(Number);
+      const candidate = new Date(date);
+      candidate.setHours(hour, minute, 0, 0);
+      if (candidate > now) candidates.push(candidate);
+    });
+  }
+  candidates.sort((a, b) => a - b);
+  if (candidates.length === 0) return "还没有设置提醒";
+  const next = candidates[0];
+  return `下一次：周${WEEK_DAY_NAMES[next.getDay()]} ${String(next.getHours()).padStart(2, "0")}:${String(next.getMinutes()).padStart(2, "0")}`;
+}
+
+function renderAlarmRules() {
+  const list = document.querySelector("#alarm-rule-list");
+  const sorted = [...alarmRules].sort((a, b) => a.time.localeCompare(b.time));
+  if (sorted.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "alarm-rule-empty";
+    empty.textContent = "还没有时间点，点击「添加时间点」设置第一个提醒。";
+    list.replaceChildren(empty);
+  } else {
+    list.replaceChildren(...sorted.map((rule) => {
+      const row = document.createElement("div");
+      row.className = alarmDeleteMode ? "alarm-rule-item deleting" : "alarm-rule-item";
+      const time = document.createElement("span");
+      time.className = "alarm-rule-time";
+      time.textContent = rule.time;
+      const days = document.createElement("span");
+      days.className = "alarm-rule-days";
+      days.textContent = formatAlarmDays(rule.days);
+      row.append(time, days);
+      if (alarmDeleteMode) {
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "alarm-rule-remove";
+        remove.textContent = "×";
+        remove.setAttribute("aria-label", `删除 ${rule.time} 的提醒`);
+        remove.addEventListener("click", () => {
+          alarmRules = alarmRules.filter((item) => item.id !== rule.id);
+          if (alarmRules.length === 0) alarmDeleteMode = false;
+          saveAlarmRules();
+          renderAlarmRules();
+          showToast(`已删除 ${rule.time} 的提醒`);
+        });
+        row.append(remove);
+      }
+      return row;
+    }));
+  }
+  document.querySelector("#alarm-next").textContent = getNextAlarmText();
+  const deleteButton = document.querySelector("#alarm-delete-mode");
+  deleteButton.textContent = alarmDeleteMode ? "完成" : "删除时间点";
+  deleteButton.disabled = alarmRules.length === 0 && !alarmDeleteMode;
+}
+
+function openAlarmSettings() {
+  alarmDeleteMode = false;
+  renderAlarmRules();
+  alarmSettingsDialog.showModal();
+}
+
+function openAddAlarm() {
+  addAlarmDays = new Set([1, 2, 3, 4, 5]);
+  document.querySelector("#alarm-time-input").value = "20:00";
+  document.querySelector("#add-alarm-error").textContent = "";
+  renderAddAlarmDays();
+  addAlarmDialog.showModal();
+}
+
+function renderAddAlarmDays() {
+  document.querySelectorAll("#alarm-day-picker [data-day]").forEach((button) => {
+    button.classList.toggle("active", addAlarmDays.has(Number(button.dataset.day)));
+  });
+}
+
+function saveAddAlarm() {
+  const time = document.querySelector("#alarm-time-input").value;
+  const error = document.querySelector("#add-alarm-error");
+  if (!time) {
+    error.textContent = "请选择提醒时间。";
+    return;
+  }
+  if (addAlarmDays.size === 0) {
+    error.textContent = "请至少选择一个星期。";
+    return;
+  }
+  const duplicate = alarmRules.some((rule) => rule.time === time
+    && [...rule.days].sort().join(",") === [...addAlarmDays].sort().join(","));
+  if (duplicate) {
+    error.textContent = "这个提醒已经存在了。";
+    return;
+  }
+  alarmRules.push({
+    id: globalThis.crypto?.randomUUID?.() || `alarm-${Date.now()}`,
+    time,
+    days: [...addAlarmDays]
+  });
+  saveAlarmRules();
+  addAlarmDialog.close();
+  alarmDeleteMode = false;
+  renderAlarmRules();
+  showToast(`已添加 ${time} 的提醒`);
+}
 
 function getUnfinishedStudents() {
   const names = new Set();
@@ -399,25 +543,62 @@ function getUnfinishedStudents() {
   return [...names];
 }
 
-function pickChineseVoice() {
-  if (!("speechSynthesis" in window)) return null;
-  const voices = window.speechSynthesis.getVoices();
+function pickChineseVoice(voices) {
   return voices.find((voice) => /^zh/i.test(voice.lang) && /Yunxi|Yunjian|Kangkang|male/i.test(voice.name))
     || voices.find((voice) => /^zh/i.test(voice.lang))
     || null;
 }
 
-function speakReminder(text) {
-  if (!("speechSynthesis" in window)) return;
+function loadSpeechVoices() {
+  return new Promise((resolve) => {
+    const voices = window.speechSynthesis.getVoices();
+    if (voices.length > 0) {
+      resolve(voices);
+      return;
+    }
+    const timer = setTimeout(() => resolve(window.speechSynthesis.getVoices()), 1000);
+    window.speechSynthesis.addEventListener("voiceschanged", () => {
+      clearTimeout(timer);
+      resolve(window.speechSynthesis.getVoices());
+    }, { once: true });
+  });
+}
+
+async function speakReminder(text, notify = false) {
+  if (!("speechSynthesis" in window)) {
+    console.error("Speech synthesis is not supported in this browser.");
+    if (notify) showToast("当前浏览器不支持语音播报，请使用 Edge 或 Chrome");
+    return;
+  }
+  const voices = await loadSpeechVoices();
+  console.info(`Speech voices available: ${voices.length}`);
   window.speechSynthesis.cancel();
+  window.speechSynthesis.resume();
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = "zh-CN";
-  const voice = pickChineseVoice();
-  if (voice) utterance.voice = voice;
+  const voice = pickChineseVoice(voices);
+  if (voice) {
+    utterance.voice = voice;
+    console.info(`Speech voice: ${voice.name} (${voice.lang})`);
+  } else {
+    console.warn("No Chinese voice found; using the browser default voice.");
+  }
   utterance.rate = 0.92;
   utterance.pitch = 0.9;
   utterance.volume = 1;
+  utterance.onstart = () => {
+    console.info("Speech started.");
+    if (notify) showToast("正在播报；若没声音，请检查系统音量和浏览器标签页是否静音");
+  };
+  utterance.onend = () => console.info("Speech ended.");
+  utterance.onerror = (event) => {
+    console.error(`Speech failed: ${event.error}`);
+    if (notify) showToast(`语音播报失败：${event.error}`);
+  };
   window.speechSynthesis.speak(utterance);
+  if (notify && voices.length === 0) {
+    showToast("没有检测到语音包，请检查系统中文语音是否安装");
+  }
 }
 
 function showAlarm(names) {
@@ -433,11 +614,10 @@ function showAlarm(names) {
 
 function checkAlarm() {
   const now = new Date();
-  const rule = ALARM_RULES.find((item) => item.days.includes(now.getDay())
-    && now.getHours() === item.hour
-    && now.getMinutes() === item.minute);
+  const time = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
+  const rule = alarmRules.find((item) => item.days.includes(now.getDay()) && item.time === time);
   if (!rule) return;
-  const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${rule.hour}:${rule.minute}`;
+  const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${rule.id}`;
   if (key === lastAlarmKey) return;
   lastAlarmKey = key;
   const names = getUnfinishedStudents();
@@ -566,6 +746,32 @@ confirmDialog.addEventListener("close", () => {
   resolver(false);
 });
 document.querySelector("#alarm-close").addEventListener("click", () => alarmDialog.close());
+document.querySelector("#alarm-settings-button").addEventListener("click", openAlarmSettings);
+document.querySelector("#alarm-settings-close").addEventListener("click", () => alarmSettingsDialog.close());
+document.querySelector("#alarm-add-button").addEventListener("click", openAddAlarm);
+document.querySelector("#alarm-preview-button").addEventListener("click", () => {
+  speakReminder("请未完成改错的同学尽快完成，完成后尽快找老师。", true);
+});
+document.querySelector("#alarm-delete-mode").addEventListener("click", () => {
+  alarmDeleteMode = !alarmDeleteMode;
+  renderAlarmRules();
+});
+document.querySelector("#add-alarm-close").addEventListener("click", () => addAlarmDialog.close());
+document.querySelector("#add-alarm-confirm").addEventListener("click", saveAddAlarm);
+document.querySelector("#alarm-day-picker").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-day]");
+  if (!button) return;
+  const day = Number(button.dataset.day);
+  if (addAlarmDays.has(day)) addAlarmDays.delete(day);
+  else addAlarmDays.add(day);
+  renderAddAlarmDays();
+});
+alarmSettingsDialog.addEventListener("click", (event) => {
+  if (event.target === alarmSettingsDialog) alarmSettingsDialog.close();
+});
+addAlarmDialog.addEventListener("click", (event) => {
+  if (event.target === addAlarmDialog) addAlarmDialog.close();
+});
 document.querySelector("#today-button").addEventListener("click", () => {
   state.selectedSubject = "all";
   state.search = "";

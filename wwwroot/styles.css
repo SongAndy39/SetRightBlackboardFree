@@ -165,6 +165,27 @@ button { color: inherit; }
 .alarm-dialog { width: min(520px, calc(100vw - 32px)); }
 .alarm-names { display: flex; max-height: 40vh; flex-wrap: wrap; gap: 7px; overflow-y: auto; }
 .alarm-name { padding: 6px 10px; border-radius: 20px; background: #fff3e4; color: #b3762c; font-size: 10px; }
+.alarm-settings-dialog { width: min(560px, calc(100vw - 32px)); }
+.alarm-clock { display: flex; align-items: center; gap: 14px; padding: 12px; border: 1px solid #efedf8; border-radius: 12px; background: linear-gradient(135deg, #faf9ff, #f4f1ff); }
+.alarm-clock-face { position: relative; width: 52px; height: 52px; flex: 0 0 52px; border: 3px solid #7866d6; border-radius: 50%; background: #fff; box-shadow: 0 6px 18px #7969dc22; }
+.alarm-clock-hand { position: absolute; bottom: 50%; left: 50%; width: 2px; border-radius: 2px; background: #7866d6; transform-origin: bottom center; }
+.alarm-clock-hand.hour { height: 14px; transform: translateX(-50%) rotate(45deg); }
+.alarm-clock-hand.minute { height: 19px; background: #b3a6ea; transform: translateX(-50%) rotate(160deg); }
+.alarm-clock-dot { position: absolute; top: 50%; left: 50%; width: 5px; height: 5px; border-radius: 50%; background: #7866d6; transform: translate(-50%, -50%); }
+.alarm-next { color: #6d5bd2; font-size: 11px; font-weight: 700; }
+.alarm-rule-list { display: flex; max-height: 42vh; flex-direction: column; gap: 8px; margin-top: 12px; overflow-y: auto; }
+.alarm-rule-item { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border: 1px solid #eeedf3; border-radius: 10px; background: #fff; }
+.alarm-rule-time { color: #4a4560; font-size: 24px; font-weight: 700; letter-spacing: 1px; }
+.alarm-rule-days { flex: 1; color: #8d8a9e; font-size: 10px; }
+.alarm-rule-item.deleting { border-color: #f3d9de; background: #fffafb; }
+.alarm-rule-remove { width: 26px; height: 26px; border: 0; border-radius: 50%; background: #ffe8ed; color: #d25775; cursor: pointer; font-size: 14px; line-height: 1; }
+.alarm-rule-remove:hover { background: #ffd4df; }
+.alarm-rule-empty { padding: 20px 12px; border: 1px dashed #e2e0ef; border-radius: 10px; color: #a4a1b4; font-size: 10px; text-align: center; }
+.alarm-rule-actions { display: flex; justify-content: space-between; gap: 10px; margin-top: 14px; }
+.alarm-time-input { width: 100%; padding: 10px 12px; border: 1px solid #e6e4ef; border-radius: 8px; color: #4a4560; font-size: 22px; font-weight: 700; letter-spacing: 1px; }
+.alarm-day-picker { display: flex; gap: 6px; }
+.alarm-day-picker button { flex: 1; padding: 8px 0; border: 1px solid #eae9f0; border-radius: 8px; background: #fafafd; color: #8d8a9e; cursor: pointer; font-size: 10px; }
+.alarm-day-picker button.active { border-color: #7866d6; background: #f0edff; color: #6d5bd2; font-weight: 700; }
 @keyframes notice-in { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
 @media (min-width: 1450px) { .page-content { padding-right: 75px; padding-left: 75px; } }
 @media (max-width: 1090px) { .sidebar { width: 205px; padding-right: 14px; padding-left: 14px; }.main-content { margin-left: 205px; }.hero-art { right: -5%; width: 52%; }.stat-caption { display: none; } }

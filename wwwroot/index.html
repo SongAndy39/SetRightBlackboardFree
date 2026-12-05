@@ -68,6 +68,7 @@
               <button type="button" class="hero-button" id="add-notice-button">发布一条通知 <span aria-hidden="true">＋</span></button>
               <button type="button" class="hero-button secondary" id="manage-students-button">添加同学 <span id="hero-student-count">67</span></button>
               <button type="button" class="hero-button secondary gray" id="delete-students-button">删除同学</button>
+              <button type="button" class="hero-button secondary" id="alarm-settings-button">定时提醒</button>
             </div>
           </div>
           <div class="hero-art" aria-hidden="true">
@@ -187,6 +188,44 @@
     <h2 id="edit-notice-title">编辑通知</h2>
     <p class="dialog-intro" id="edit-notice-intro">点击同学姓名标记完成，完成后会从这条通知中移除。</p>
     <div class="picker-grid roster-grid" id="edit-notice-grid"></div>
+  </dialog>
+
+  <dialog class="notice-dialog alarm-settings-dialog" id="alarm-settings-dialog" aria-labelledby="alarm-settings-title">
+    <button class="dialog-close" id="alarm-settings-close" type="button" aria-label="关闭">×</button>
+    <span class="section-kicker">SCHEDULED REMINDER</span>
+    <h2 id="alarm-settings-title">定时提醒</h2>
+    <p class="dialog-intro">到点会语音播报并弹出未完成改错的同学名单，需要保持页面打开。</p>
+    <div class="alarm-clock" aria-hidden="true">
+      <span class="alarm-clock-face"><span class="alarm-clock-hand hour"></span><span class="alarm-clock-hand minute"></span><span class="alarm-clock-dot"></span></span>
+      <span class="alarm-next" id="alarm-next">还没有设置提醒</span>
+    </div>
+    <div class="alarm-rule-list" id="alarm-rule-list"></div>
+    <div class="alarm-rule-actions">
+      <button class="confirm-cancel" id="alarm-preview-button" type="button">试听播报</button>
+      <button class="confirm-cancel" id="alarm-delete-mode" type="button">删除时间点</button>
+      <button class="submit-button" id="alarm-add-button" type="button">添加时间点 <span>＋</span></button>
+    </div>
+  </dialog>
+
+  <dialog class="notice-dialog" id="add-alarm-dialog" aria-labelledby="add-alarm-title">
+    <button class="dialog-close" id="add-alarm-close" type="button" aria-label="关闭">×</button>
+    <span class="section-kicker">NEW REMINDER</span>
+    <h2 id="add-alarm-title">添加时间点</h2>
+    <p class="dialog-intro">选择提醒时间和重复的星期。</p>
+    <label class="form-label" for="alarm-time-input">提醒时间</label>
+    <input class="alarm-time-input" id="alarm-time-input" type="time" value="20:00" required>
+    <label class="form-label">重复星期</label>
+    <div class="alarm-day-picker" id="alarm-day-picker">
+      <button type="button" data-day="1">一</button>
+      <button type="button" data-day="2">二</button>
+      <button type="button" data-day="3">三</button>
+      <button type="button" data-day="4">四</button>
+      <button type="button" data-day="5">五</button>
+      <button type="button" data-day="6">六</button>
+      <button type="button" data-day="0">日</button>
+    </div>
+    <span class="form-error" id="add-alarm-error" role="alert"></span>
+    <div class="form-footer"><button class="submit-button" id="add-alarm-confirm" type="button">保存时间点 <span>✓</span></button></div>
   </dialog>
 
   <dialog class="notice-dialog confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
