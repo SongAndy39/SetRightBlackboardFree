@@ -2,21 +2,32 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 var builder = WebApplication.CreateBuilder(args);
+// 默认会向 Windows 事件日志写日志，普通权限下会被拒绝，进而把真正的错误掩盖掉。
+builder.Logging.ClearProviders();
+builder.Logging.AddSimpleConsole(options => options.SingleLine = false);
 if (string.IsNullOrWhiteSpace(builder.Configuration["urls"]))
 {
     builder.WebHost.UseUrls("http://127.0.0.1:5089");
 }
 
 var app = builder.Build();
+app.UseExceptionHandler(errorApp => errorApp.Run(async context =>
+{
+    context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+    context.Response.ContentType = "application/json; charset=utf-8";
+    await context.Response.WriteAsJsonAsync(new
+    {
+        message = "数据保存失败：数据文件可能被占用或被安全软件拦截，请稍后重试。"
+    });
+}));
 var assembly = typeof(SubjectData).Assembly;
 var indexHtml = ReadEmbeddedText(assembly, "SetRightBlackboardFree.index.html");
 var appScript = ReadEmbeddedText(assembly, "SetRightBlackboardFree.app.js");
 var styles = ReadEmbeddedText(assembly, "SetRightBlackboardFree.styles.css");
-var dataDirectory = Path.Combine(
-    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-    "SetRightBlackboardFree");
+var dataDirectory = ResolveDataDirectory();
 var noticeStore = new NoticeStore(Path.Combine(dataDirectory, "notices.json"));
 var studentStore = new StudentStore(Path.Combine(dataDirectory, "students.json"));
 
@@ -54,27 +65,79 @@ app.MapPost("/api/notices", async (CreateNoticeRequest request, CancellationToke
         return Results.BadRequest(new { message = "请选择有效的学科。" });
     }
 
-    var studentName = request.StudentName?.Trim();
+    var kind = string.IsNullOrWhiteSpace(request.Kind) ? NoticeKinds.Correct : request.Kind.Trim();
+    if (!NoticeKinds.All.Contains(kind))
+    {
+        return Results.BadRequest(new { message = "任务类型不正确。" });
+    }
+
+    var names = (request.StudentNames ?? [])
+        .Select(name => name?.Trim())
+        .Where(name => !string.IsNullOrWhiteSpace(name))
+        .Distinct(StringComparer.OrdinalIgnoreCase)
+        .ToArray();
+    if (names.Length == 0)
+    {
+        return Results.BadRequest(new { message = "请至少选择一位同学。" });
+    }
+
+    if (names.Any(name => name!.Length > 40))
+    {
+        return Results.BadRequest(new { message = "同学姓名不能超过 40 个字符。" });
+    }
+
     var content = request.Content?.Trim();
-    if (string.IsNullOrWhiteSpace(studentName) || studentName.Length > 40)
+    if (content is { Length: > 1000 })
     {
-        return Results.BadRequest(new { message = "学生姓名不能为空且不能超过 40 个字符。" });
+        return Results.BadRequest(new { message = "通知内容不能超过 1000 个字符。" });
     }
 
-    if (string.IsNullOrWhiteSpace(content) || content.Length > 1000)
+    if (string.IsNullOrWhiteSpace(content))
     {
-        return Results.BadRequest(new { message = "通知内容不能为空且不能超过 1000 个字符。" });
+        content = null;
     }
 
-    var student = await studentStore.AddAsync(studentName, cancellationToken);
-    var notice = new Notice(
-        Guid.NewGuid(),
-        subjectId,
-        student.Name,
-        content,
-        DateTimeOffset.UtcNow);
+    var savedNames = new List<string>();
+    foreach (var name in names)
+    {
+        var saved = await studentStore.AddAsync(name!, cancellationToken);
+        savedNames.Add(saved.Name);
+    }
+
+    var notice = new Notice
+    {
+        Id = Guid.NewGuid(),
+        SubjectId = subjectId,
+        Kind = kind,
+        Students = savedNames,
+        Content = content,
+        CreatedAt = DateTimeOffset.UtcNow
+    };
     await noticeStore.AddAsync(notice, cancellationToken);
     return Results.Created($"/api/notices/{notice.Id}", notice);
+});
+app.MapDelete("/api/notices/{id:guid}/students/{name}", async (Guid id, string name, CancellationToken cancellationToken) =>
+{
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        return Results.BadRequest(new { message = "同学姓名不能为空。" });
+    }
+
+    var result = await noticeStore.RemoveStudentAsync(id, name.Trim(), cancellationToken);
+    return result == NoticeUpdateResult.NotFound
+        ? Results.NotFound(new { message = "这条通知已不存在。" })
+        : Results.NoContent();
+});
+app.MapDelete("/api/students/{name}", async (string name, CancellationToken cancellationToken) =>
+{
+    if (string.IsNullOrWhiteSpace(name))
+    {
+        return Results.BadRequest(new { message = "同学姓名不能为空。" });
+    }
+
+    return await studentStore.RemoveAsync(name.Trim(), cancellationToken)
+        ? Results.NoContent()
+        : Results.NotFound(new { message = "名单中没有这位同学。" });
 });
 app.MapDelete("/api/notices/{id:guid}", async (Guid id, CancellationToken cancellationToken) =>
     await noticeStore.DeleteAsync(id, cancellationToken)
@@ -108,20 +171,83 @@ static string ReadEmbeddedText(Assembly assembly, string resourceName)
     return reader.ReadToEnd();
 }
 
+static string ResolveDataDirectory()
+{
+    var configured = Environment.GetEnvironmentVariable("SETRIGHT_DATA_DIR");
+    if (!string.IsNullOrWhiteSpace(configured))
+    {
+        return configured;
+    }
+
+    var preferred = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "SetRightBlackboardFree");
+    // 部分安全软件会拦截应用写用户目录，此时退回到程序所在目录，保证功能可用。
+    return CanWrite(Path.Combine(preferred, ".write-test"))
+        ? preferred
+        : Path.Combine(AppContext.BaseDirectory, "data");
+}
+
+static bool CanWrite(string probePath)
+{
+    try
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(probePath)!);
+        File.WriteAllText(probePath, "ok");
+        File.Delete(probePath);
+        return true;
+    }
+    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+    {
+        return false;
+    }
+}
+
 internal sealed record Subject(string Id, string Name, string ShortName, string Color, string Background);
 
-internal sealed record Notice(
-    Guid Id,
-    string SubjectId,
-    string StudentName,
-    string Content,
-    DateTimeOffset CreatedAt);
+internal static class NoticeKinds
+{
+    public const string Correct = "改错";
+    public const string Office = "去老师办公室";
 
-internal sealed record CreateNoticeRequest(string? SubjectId, string? StudentName, string? Content);
+    public static readonly IReadOnlyList<string> All = [Correct, Office];
+}
+
+internal sealed record Notice
+{
+    public Guid Id { get; init; }
+
+    public string SubjectId { get; init; } = "";
+
+    public string Kind { get; init; } = NoticeKinds.Correct;
+
+    public List<string> Students { get; init; } = [];
+
+    // 兼容旧版本数据文件里的单个 studentName 字段。
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StudentName { get; init; }
+
+    public string? Content { get; init; }
+
+    public DateTimeOffset CreatedAt { get; init; }
+}
+
+internal sealed record CreateNoticeRequest(
+    string? SubjectId,
+    string[]? StudentNames,
+    string? Kind,
+    string? Content);
 
 internal sealed record CreateStudentRequest(string? Name);
 
 internal sealed record StudentAddResult(string Name, bool Added);
+
+internal enum NoticeUpdateResult
+{
+    NotFound,
+    Updated,
+    Deleted
+}
 
 internal sealed class StudentStore(string filePath)
 {
@@ -168,6 +294,27 @@ internal sealed class StudentStore(string filePath)
         }
     }
 
+    public async Task<bool> RemoveAsync(string name, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var students = await ReadAsync(cancellationToken);
+            var removed = students.RemoveAll(student =>
+                string.Equals(student, name, StringComparison.OrdinalIgnoreCase)) > 0;
+            if (removed)
+            {
+                await WriteAsync(students, cancellationToken);
+            }
+
+            return removed;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task<List<string>> ReadAsync(CancellationToken cancellationToken)
     {
         if (!File.Exists(filePath))
@@ -182,9 +329,7 @@ internal sealed class StudentStore(string filePath)
 
     private async Task WriteAsync(List<string> students, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
-        await using var stream = File.Create(filePath);
-        await JsonSerializer.SerializeAsync(stream, students, JsonOptions, cancellationToken);
+        await JsonFile.WriteAllAsync(filePath, students, JsonOptions, cancellationToken);
     }
 }
 
@@ -246,6 +391,40 @@ internal sealed class NoticeStore(string filePath)
         }
     }
 
+    public async Task<NoticeUpdateResult> RemoveStudentAsync(Guid id, string name, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var notices = await ReadAsync(cancellationToken);
+            var index = notices.FindIndex(notice => notice.Id == id);
+            if (index < 0)
+            {
+                return NoticeUpdateResult.NotFound;
+            }
+
+            var notice = notices[index];
+            var remaining = notice.Students
+                .Where(student => !string.Equals(student, name, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+
+            if (remaining.Count == 0)
+            {
+                notices.RemoveAt(index);
+                await WriteAsync(notices, cancellationToken);
+                return NoticeUpdateResult.Deleted;
+            }
+
+            notices[index] = notice with { Students = remaining };
+            await WriteAsync(notices, cancellationToken);
+            return NoticeUpdateResult.Updated;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task<List<Notice>> ReadAsync(CancellationToken cancellationToken)
     {
         if (!File.Exists(filePath))
@@ -254,15 +433,47 @@ internal sealed class NoticeStore(string filePath)
         }
 
         await using var stream = File.OpenRead(filePath);
-        return await JsonSerializer.DeserializeAsync<List<Notice>>(stream, JsonOptions, cancellationToken)
+        var notices = await JsonSerializer.DeserializeAsync<List<Notice>>(stream, JsonOptions, cancellationToken)
             ?? [];
+        foreach (var notice in notices)
+        {
+            // 旧数据只有单个 studentName，读取时合并到新字段，避免历史通知丢失。
+            if (notice.Students.Count == 0 && !string.IsNullOrWhiteSpace(notice.StudentName))
+            {
+                notice.Students.Add(notice.StudentName.Trim());
+            }
+        }
+
+        return notices;
     }
 
     private async Task WriteAsync(List<Notice> notices, CancellationToken cancellationToken)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(filePath)!);
-        await using var stream = File.Create(filePath);
-        await JsonSerializer.SerializeAsync(stream, notices, JsonOptions, cancellationToken);
+        await JsonFile.WriteAllAsync(filePath, notices, JsonOptions, cancellationToken);
+    }
+}
+
+internal static class JsonFile
+{
+    // 先写临时文件再替换，遇到杀毒软件/索引器的瞬时占用时自动重试。
+    public static async Task WriteAllAsync<T>(string path, T value, JsonSerializerOptions options, CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(value, options);
+        var tempPath = path + ".tmp";
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                await File.WriteAllBytesAsync(tempPath, bytes, cancellationToken);
+                File.Move(tempPath, path, true);
+                return;
+            }
+            catch (Exception exception) when ((exception is IOException or UnauthorizedAccessException) && attempt < 4)
+            {
+                await Task.Delay(80 * (attempt + 1), cancellationToken);
+            }
+        }
     }
 }
 

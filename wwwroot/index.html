@@ -67,6 +67,7 @@
             <div class="hero-actions">
               <button type="button" class="hero-button" id="add-notice-button">发布一条通知 <span aria-hidden="true">＋</span></button>
               <button type="button" class="hero-button secondary" id="manage-students-button">添加同学 <span id="hero-student-count">67</span></button>
+              <button type="button" class="hero-button secondary gray" id="delete-students-button">删除同学</button>
             </div>
           </div>
           <div class="hero-art" aria-hidden="true">
@@ -132,11 +133,18 @@
       <select id="notice-subject" name="subjectId" required>
         <option value="" selected disabled>请选择学科</option>
       </select>
-      <label class="form-label" for="student-name">同学姓名</label>
-      <div class="name-field"><input id="student-name" name="studentName" list="student-options" maxlength="40" placeholder="输入姓名或从名单中选择" autocomplete="off" required><datalist id="student-options"></datalist><span>同学改错</span></div>
-      <button class="roster-link" id="add-student-inline" type="button">＋ 名单里没有？添加新同学</button>
-      <label class="form-label" for="notice-content">改错内容</label>
-      <textarea id="notice-content" name="content" maxlength="1000" rows="4" placeholder="例如：订正了数学练习册第 12 题，并写下了正确解法。" required></textarea>
+      <label class="form-label">选择同学</label>
+      <div class="selected-students" id="selected-students" aria-live="polite"></div>
+      <button class="roster-link" id="open-student-picker" type="button">＋ 选择同学</button>
+      <button class="roster-link" id="add-student-inline" type="button">名单里没有？添加新同学</button>
+      <span id="student-select-error" class="form-error" role="alert"></span>
+      <label class="form-label">任务类型</label>
+      <div class="kind-switch" id="kind-switch" role="group" aria-label="任务类型">
+        <button type="button" class="kind-option active" data-kind="改错">改错</button>
+        <button type="button" class="kind-option" data-kind="去老师办公室">去老师办公室</button>
+      </div>
+      <label class="form-label" for="notice-content">补充内容（选填）</label>
+      <textarea id="notice-content" name="content" maxlength="1000" rows="4" placeholder="可以不填，也可以在发布后补充说明，例如订正了哪道题。"></textarea>
       <div class="form-footer"><span id="form-error" class="form-error" role="alert"></span><button class="submit-button" type="submit">发布通知 <span>↗</span></button></div>
     </form>
   </dialog>
@@ -151,6 +159,52 @@
       <input class="student-name-input" id="new-student-name" name="name" maxlength="40" placeholder="请输入同学姓名" autocomplete="off" required>
       <div class="form-footer"><span id="student-form-error" class="form-error" role="alert"></span><button class="submit-button" type="submit">保存姓名 <span>↗</span></button></div>
     </form>
+  </dialog>
+
+  <dialog class="notice-dialog picker-dialog" id="student-picker-dialog" aria-labelledby="picker-title">
+    <button class="dialog-close" id="student-picker-close" type="button" aria-label="关闭">×</button>
+    <span class="section-kicker">SELECT STUDENTS</span>
+    <h2 id="picker-title">选择同学</h2>
+    <p class="dialog-intro">点击姓名选中或取消，确认后填入通知；可以一次选择多位同学。</p>
+    <div class="picker-grid" id="picker-grid"></div>
+    <div class="picker-footer">
+      <span class="picker-count" id="picker-count">已选 0 位同学</span>
+      <button class="submit-button" id="picker-confirm" type="button">确认 <span>✓</span></button>
+    </div>
+  </dialog>
+
+  <dialog class="notice-dialog" id="delete-student-dialog" aria-labelledby="delete-student-title">
+    <button class="dialog-close" id="delete-student-close" type="button" aria-label="关闭">×</button>
+    <span class="section-kicker">CLASS ROSTER</span>
+    <h2 id="delete-student-title">删除同学</h2>
+    <p class="dialog-intro">点击同学姓名后确认删除；已发布的通知不会受到影响。</p>
+    <div class="picker-grid roster-grid" id="delete-student-grid"></div>
+  </dialog>
+
+  <dialog class="notice-dialog" id="edit-notice-dialog" aria-labelledby="edit-notice-title">
+    <button class="dialog-close" id="edit-notice-close" type="button" aria-label="关闭">×</button>
+    <span class="section-kicker">NOTICE DETAIL</span>
+    <h2 id="edit-notice-title">编辑通知</h2>
+    <p class="dialog-intro" id="edit-notice-intro">点击同学姓名标记完成，完成后会从这条通知中移除。</p>
+    <div class="picker-grid roster-grid" id="edit-notice-grid"></div>
+  </dialog>
+
+  <dialog class="notice-dialog confirm-dialog" id="confirm-dialog" aria-labelledby="confirm-title">
+    <span class="section-kicker">PLEASE CONFIRM</span>
+    <h2 id="confirm-title">是否确认</h2>
+    <p class="dialog-intro" id="confirm-message"></p>
+    <div class="confirm-actions">
+      <button class="confirm-cancel" id="confirm-cancel" type="button">取消</button>
+      <button class="confirm-ok" id="confirm-ok" type="button">确认</button>
+    </div>
+  </dialog>
+
+  <dialog class="notice-dialog alarm-dialog" id="alarm-dialog" aria-labelledby="alarm-title">
+    <span class="section-kicker">CLASS REMINDER</span>
+    <h2 id="alarm-title">还没完成改错的同学</h2>
+    <p class="dialog-intro">请未完成改错的同学尽快完成，完成后尽快找老师。</p>
+    <div class="alarm-names" id="alarm-names"></div>
+    <div class="form-footer"><button class="submit-button" id="alarm-close" type="button">知道了 <span>✓</span></button></div>
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
