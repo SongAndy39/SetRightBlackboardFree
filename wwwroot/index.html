@@ -46,6 +46,7 @@
           <button class="icon-button" id="today-button" type="button" aria-label="回到全部通知" title="全部通知">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.5 12 4l8 6.5"></path><path d="M6.5 9.5V20h11V9.5M10 20v-6h4v6"></path></svg>
           </button>
+          <button class="admin-button" id="admin-button" type="button">家长设置</button>
         </div>
       </header>
 
@@ -244,6 +245,53 @@
     <p class="dialog-intro">请未完成改错的同学尽快完成，完成后尽快找老师。</p>
     <div class="alarm-names" id="alarm-names"></div>
     <div class="form-footer"><button class="submit-button" id="alarm-close" type="button">知道了 <span>✓</span></button></div>
+  </dialog>
+
+  <dialog class="notice-dialog security-dialog" id="admin-password-dialog" aria-labelledby="admin-password-title">
+    <form id="admin-password-form">
+      <button class="dialog-close" id="admin-password-close" type="button" aria-label="关闭">×</button>
+      <span class="section-kicker">PARENT CONTROL</span>
+      <h2 id="admin-password-title">管理员验证</h2>
+      <p class="dialog-intro" id="admin-password-description">输入管理员密码后才能发布通知或修改班级名单。</p>
+      <label class="form-label" for="admin-password-input">管理员密码</label>
+      <input class="student-name-input" id="admin-password-input" name="password" type="password" autocomplete="current-password" maxlength="128" required>
+      <span class="form-error" id="admin-password-error" role="alert"></span>
+      <div class="form-footer">
+        <button class="confirm-cancel" id="admin-password-cancel" type="button">取消</button>
+        <button class="submit-button" type="submit" id="admin-password-submit">验证密码 <span>↗</span></button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog class="notice-dialog security-dialog" id="admin-settings-dialog" aria-labelledby="admin-settings-title">
+    <button class="dialog-close" id="admin-settings-close" type="button" aria-label="关闭">×</button>
+    <span class="section-kicker">PARENT CONTROL</span>
+    <h2 id="admin-settings-title">家长设置</h2>
+    <p class="dialog-intro">管理员已解锁。关闭应用后会自动重新锁定。</p>
+    <div class="security-actions">
+      <button class="confirm-cancel" id="change-password-button" type="button">修改管理员密码</button>
+      <button class="confirm-cancel" id="lock-admin-button" type="button">立即锁定</button>
+    </div>
+  </dialog>
+
+  <dialog class="notice-dialog security-dialog" id="change-password-dialog" aria-labelledby="change-password-title">
+    <form id="change-password-form">
+      <button class="dialog-close" id="change-password-close" type="button" aria-label="关闭">×</button>
+      <span class="section-kicker">CHANGE PASSWORD</span>
+      <h2 id="change-password-title">修改管理员密码</h2>
+      <p class="dialog-intro">新密码至少 8 个字符。更新后，其他已解锁会话将失效。</p>
+      <label class="form-label" for="current-password-input">当前密码</label>
+      <input class="student-name-input" id="current-password-input" name="currentPassword" type="password" autocomplete="current-password" maxlength="128" required>
+      <label class="form-label" for="new-password-input">新密码</label>
+      <input class="student-name-input" id="new-password-input" name="newPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+      <label class="form-label" for="confirm-password-input">确认新密码</label>
+      <input class="student-name-input" id="confirm-password-input" type="password" autocomplete="new-password" minlength="8" maxlength="128" required>
+      <span class="form-error" id="change-password-error" role="alert"></span>
+      <div class="form-footer">
+        <button class="confirm-cancel" id="change-password-cancel" type="button">取消</button>
+        <button class="submit-button" type="submit">保存新密码 <span>↗</span></button>
+      </div>
+    </form>
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

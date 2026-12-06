@@ -1,5 +1,7 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Reflection;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -28,6 +30,7 @@ var indexHtml = ReadEmbeddedText(assembly, "SetRightBlackboardFree.index.html");
 var appScript = ReadEmbeddedText(assembly, "SetRightBlackboardFree.app.js");
 var styles = ReadEmbeddedText(assembly, "SetRightBlackboardFree.styles.css");
 var dataDirectory = ResolveDataDirectory();
+var adminSecurity = new AdminSecurity(Path.Combine(dataDirectory, "admin-password.json"));
 var noticeStore = new NoticeStore(Path.Combine(dataDirectory, "notices.json"));
 var studentStore = new StudentStore(Path.Combine(dataDirectory, "students.json"));
 
@@ -37,6 +40,38 @@ app.MapGet("/app.js", () => Results.Content(appScript, "text/javascript; charset
 app.MapGet("/styles.css", () => Results.Content(styles, "text/css; charset=utf-8"));
 
 app.MapGet("/api/subjects", () => Results.Ok(SubjectData.All));
+app.MapGet("/api/auth/status", async (HttpContext context, CancellationToken cancellationToken) =>
+    Results.Ok(new
+    {
+        configured = await adminSecurity.IsConfiguredAsync(cancellationToken),
+        authorized = adminSecurity.IsAuthorized(context)
+    }));
+app.MapPost("/api/auth/setup", async (SetupPasswordRequest request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    var result = await adminSecurity.SetupAsync(request.Password, context, cancellationToken);
+    return result.Success
+        ? Results.Ok(new { configured = true, authorized = true })
+        : Results.Json(new { message = result.Message }, statusCode: result.StatusCode);
+});
+app.MapPost("/api/auth/login", async (PasswordRequest request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    var result = await adminSecurity.LoginAsync(request.Password, context, cancellationToken);
+    return result.Success
+        ? Results.Ok(new { authorized = true })
+        : Results.Json(new { message = result.Message }, statusCode: result.StatusCode);
+});
+app.MapPost("/api/auth/change-password", async (ChangePasswordRequest request, HttpContext context, CancellationToken cancellationToken) =>
+{
+    var result = await adminSecurity.ChangePasswordAsync(request.CurrentPassword, request.NewPassword, context, cancellationToken);
+    return result.Success
+        ? Results.Ok(new { changed = true, authorized = true })
+        : Results.Json(new { message = result.Message }, statusCode: result.StatusCode);
+}).AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
+app.MapPost("/api/auth/logout", (HttpContext context) =>
+{
+    adminSecurity.Lock(context);
+    return Results.Ok(new { authorized = false });
+});
 app.MapGet("/api/students", async (CancellationToken cancellationToken) =>
     Results.Ok(await studentStore.GetAllAsync(cancellationToken)));
 app.MapPost("/api/students", async (CreateStudentRequest request, CancellationToken cancellationToken) =>
@@ -49,7 +84,7 @@ app.MapPost("/api/students", async (CreateStudentRequest request, CancellationTo
 
     var result = await studentStore.AddAsync(name, cancellationToken);
     return Results.Ok(new { name = result.Name, added = result.Added });
-});
+}).AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
 app.MapGet("/api/notices", async (string? subject, CancellationToken cancellationToken) =>
 {
     var notices = await noticeStore.GetAllAsync(cancellationToken);
@@ -115,7 +150,7 @@ app.MapPost("/api/notices", async (CreateNoticeRequest request, CancellationToke
     };
     await noticeStore.AddAsync(notice, cancellationToken);
     return Results.Created($"/api/notices/{notice.Id}", notice);
-});
+}).AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
 app.MapDelete("/api/notices/{id:guid}/students/{name}", async (Guid id, string name, CancellationToken cancellationToken) =>
 {
     if (string.IsNullOrWhiteSpace(name))
@@ -127,7 +162,7 @@ app.MapDelete("/api/notices/{id:guid}/students/{name}", async (Guid id, string n
     return result == NoticeUpdateResult.NotFound
         ? Results.NotFound(new { message = "这条通知已不存在。" })
         : Results.NoContent();
-});
+}).AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
 app.MapDelete("/api/students/{name}", async (string name, CancellationToken cancellationToken) =>
 {
     if (string.IsNullOrWhiteSpace(name))
@@ -138,11 +173,12 @@ app.MapDelete("/api/students/{name}", async (string name, CancellationToken canc
     return await studentStore.RemoveAsync(name.Trim(), cancellationToken)
         ? Results.NoContent()
         : Results.NotFound(new { message = "名单中没有这位同学。" });
-});
+}).AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
 app.MapDelete("/api/notices/{id:guid}", async (Guid id, CancellationToken cancellationToken) =>
     await noticeStore.DeleteAsync(id, cancellationToken)
         ? Results.NoContent()
-        : Results.NotFound(new { message = "这条通知已不存在。" }));
+        : Results.NotFound(new { message = "这条通知已不存在。" }))
+    .AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
 app.MapFallback(() => Results.Content(indexHtml, "text/html; charset=utf-8"));
 
 app.Lifetime.ApplicationStarted.Register(() =>
@@ -240,7 +276,286 @@ internal sealed record CreateNoticeRequest(
 
 internal sealed record CreateStudentRequest(string? Name);
 
+internal sealed record SetupPasswordRequest(string? Password);
+
+internal sealed record PasswordRequest(string? Password);
+
+internal sealed record ChangePasswordRequest(string? CurrentPassword, string? NewPassword);
+
 internal sealed record StudentAddResult(string Name, bool Added);
+
+internal sealed record PasswordRecord(string Salt, string Hash);
+
+internal sealed record PasswordOperationResult(bool Success, int StatusCode, string Message);
+
+internal sealed class AdminSecurity(string filePath)
+{
+    private const int Iterations = 600_000;
+    private const int MinimumPasswordLength = 8;
+    private const int MaximumFailedAttempts = 5;
+    private const string CookieName = "srbf_admin";
+    private static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+    private static readonly TimeSpan LockoutDuration = TimeSpan.FromMinutes(1);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true
+    };
+
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _sessions = new(StringComparer.Ordinal);
+    private int _failedAttempts;
+    private DateTimeOffset _lockedUntil;
+
+    public bool IsAuthorized(HttpContext context)
+    {
+        if (!context.Request.Cookies.TryGetValue(CookieName, out var token))
+        {
+            return false;
+        }
+
+        if (_sessions.TryGetValue(token, out var expiresAt) && expiresAt > DateTimeOffset.UtcNow)
+        {
+            return true;
+        }
+
+        _sessions.TryRemove(token, out _);
+        return false;
+    }
+
+    public Task<bool> IsConfiguredAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(File.Exists(filePath));
+
+    public async Task<PasswordOperationResult> SetupAsync(
+        string? password,
+        HttpContext context,
+        CancellationToken cancellationToken)
+    {
+        var validation = ValidateNewPassword(password);
+        if (validation is not null)
+        {
+            return new PasswordOperationResult(false, StatusCodes.Status400BadRequest, validation);
+        }
+
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (File.Exists(filePath))
+            {
+                return new PasswordOperationResult(false, StatusCodes.Status409Conflict, "管理员密码已经设置，请输入密码解锁。");
+            }
+
+            await SavePasswordAsync(password!, cancellationToken);
+            CreateSession(context);
+            return new PasswordOperationResult(true, StatusCodes.Status200OK, "");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<PasswordOperationResult> LoginAsync(
+        string? password,
+        HttpContext context,
+        CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_lockedUntil > DateTimeOffset.UtcNow)
+            {
+                var seconds = (int)Math.Ceiling((_lockedUntil - DateTimeOffset.UtcNow).TotalSeconds);
+                return new PasswordOperationResult(false, StatusCodes.Status429TooManyRequests, $"尝试次数过多，请等待 {seconds} 秒后再试。");
+            }
+
+            var record = await ReadPasswordAsync(cancellationToken);
+            if (record is null)
+            {
+                return new PasswordOperationResult(false, StatusCodes.Status409Conflict, "管理员密码尚未设置，请先创建密码。");
+            }
+
+            if (!VerifyPassword(password, record))
+            {
+                RegisterFailedAttempt();
+                return _lockedUntil > DateTimeOffset.UtcNow
+                    ? new PasswordOperationResult(false, StatusCodes.Status429TooManyRequests, "密码错误次数过多，请一分钟后再试。")
+                    : new PasswordOperationResult(false, StatusCodes.Status401Unauthorized, "密码不正确，请重试。");
+            }
+
+            ResetFailedAttempts();
+            CreateSession(context);
+            return new PasswordOperationResult(true, StatusCodes.Status200OK, "");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<PasswordOperationResult> ChangePasswordAsync(
+        string? currentPassword,
+        string? newPassword,
+        HttpContext context,
+        CancellationToken cancellationToken)
+    {
+        var validation = ValidateNewPassword(newPassword);
+        if (validation is not null)
+        {
+            return new PasswordOperationResult(false, StatusCodes.Status400BadRequest, validation);
+        }
+
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var record = await ReadPasswordAsync(cancellationToken);
+            if (record is null || !VerifyPassword(currentPassword, record))
+            {
+                return new PasswordOperationResult(false, StatusCodes.Status400BadRequest, "当前密码不正确。");
+            }
+
+            await SavePasswordAsync(newPassword!, cancellationToken);
+            foreach (var token in _sessions.Keys)
+            {
+                _sessions.TryRemove(token, out _);
+            }
+
+            CreateSession(context);
+            return new PasswordOperationResult(true, StatusCodes.Status200OK, "");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public void Lock(HttpContext context)
+    {
+        if (context.Request.Cookies.TryGetValue(CookieName, out var token))
+        {
+            _sessions.TryRemove(token, out _);
+        }
+
+        context.Response.Cookies.Delete(CookieName, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = context.Request.IsHttps,
+            Path = "/"
+        });
+    }
+
+    private static string? ValidateNewPassword(string? password)
+    {
+        if (string.IsNullOrEmpty(password) || password.Length < MinimumPasswordLength)
+        {
+            return "密码至少需要 8 个字符。";
+        }
+
+        if (password.Length > 128)
+        {
+            return "密码不能超过 128 个字符。";
+        }
+
+        return null;
+    }
+
+    private static bool VerifyPassword(string? password, PasswordRecord record)
+    {
+        if (string.IsNullOrEmpty(password) || password.Length > 128)
+        {
+            return false;
+        }
+
+        var salt = Convert.FromBase64String(record.Salt);
+        var expectedHash = Convert.FromBase64String(record.Hash);
+        var actualHash = HashPassword(password, salt);
+        return CryptographicOperations.FixedTimeEquals(actualHash, expectedHash);
+    }
+
+    private static byte[] HashPassword(string password, byte[] salt) =>
+        Rfc2898DeriveBytes.Pbkdf2(
+            Encoding.UTF8.GetBytes(password),
+            salt,
+            Iterations,
+            HashAlgorithmName.SHA256,
+            32);
+
+    private async Task<PasswordRecord?> ReadPasswordAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(filePath))
+        {
+            return null;
+        }
+
+        await using var stream = File.OpenRead(filePath);
+        return await JsonSerializer.DeserializeAsync<PasswordRecord>(stream, JsonOptions, cancellationToken);
+    }
+
+    private async Task SavePasswordAsync(string password, CancellationToken cancellationToken)
+    {
+        var salt = RandomNumberGenerator.GetBytes(32);
+        var record = new PasswordRecord(
+            Convert.ToBase64String(salt),
+            Convert.ToBase64String(HashPassword(password, salt)));
+        await JsonFile.WriteAllAsync(filePath, record, JsonOptions, cancellationToken);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(filePath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        }
+    }
+
+    private void CreateSession(HttpContext context)
+    {
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        var expiresAt = DateTimeOffset.UtcNow.Add(SessionLifetime);
+        _sessions[token] = expiresAt;
+        context.Response.Cookies.Append(CookieName, token, new CookieOptions
+        {
+            HttpOnly = true,
+            SameSite = SameSiteMode.Strict,
+            Secure = context.Request.IsHttps,
+            IsEssential = true,
+            Path = "/",
+            Expires = expiresAt
+        });
+    }
+
+    private void RegisterFailedAttempt()
+    {
+        _failedAttempts++;
+        if (_failedAttempts >= MaximumFailedAttempts)
+        {
+            _lockedUntil = DateTimeOffset.UtcNow.Add(LockoutDuration);
+            _failedAttempts = 0;
+        }
+    }
+
+    private void ResetFailedAttempts()
+    {
+        _failedAttempts = 0;
+        _lockedUntil = DateTimeOffset.MinValue;
+    }
+}
+
+internal static class AdminAuthorizationFilter
+{
+    public static IEndpointFilter Create(AdminSecurity security) => new Filter(security);
+
+    private sealed class Filter(AdminSecurity security) : IEndpointFilter
+    {
+        public async ValueTask<object?> InvokeAsync(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
+        {
+            if (!security.IsAuthorized(context.HttpContext))
+            {
+                return Results.Json(
+                    new { message = "需要先输入管理员密码，才能修改通知或班级名单。" },
+                    statusCode: StatusCodes.Status401Unauthorized);
+            }
+
+            return await next(context);
+        }
+    }
+}
 
 internal enum NoticeUpdateResult
 {

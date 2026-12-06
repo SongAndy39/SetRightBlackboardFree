@@ -7,7 +7,8 @@ const state = {
   selectedStudents: [],
   selectedKind: "改错",
   pickerSelection: new Set(),
-  editingNoticeId: null
+  editingNoticeId: null,
+  admin: { configured: false, authorized: false }
 };
 
 const KINDS = ["改错", "去老师办公室"];
@@ -24,6 +25,11 @@ const confirmDialog = document.querySelector("#confirm-dialog");
 const alarmDialog = document.querySelector("#alarm-dialog");
 const alarmSettingsDialog = document.querySelector("#alarm-settings-dialog");
 const addAlarmDialog = document.querySelector("#add-alarm-dialog");
+const adminPasswordDialog = document.querySelector("#admin-password-dialog");
+const adminPasswordForm = document.querySelector("#admin-password-form");
+const adminSettingsDialog = document.querySelector("#admin-settings-dialog");
+const changePasswordDialog = document.querySelector("#change-password-dialog");
+const changePasswordForm = document.querySelector("#change-password-form");
 const noticeForm = document.querySelector("#notice-form");
 const studentForm = document.querySelector("#student-form");
 const toast = document.querySelector("#toast");
@@ -31,6 +37,9 @@ let toastTimeout;
 let returnToNoticeForm = false;
 let pendingStudentOnReturn = null;
 let confirmResolver = null;
+let adminPromptPromise = null;
+let adminPromptResolver = null;
+let adminPromptMode = "login";
 
 function escapeHtml(value) {
   return String(value).replace(/[&<>"']/g, (character) => ({
@@ -43,7 +52,14 @@ function escapeHtml(value) {
 }
 
 async function request(url, options) {
-  const response = await fetch(url, options);
+  let response = await fetch(url, options);
+  if (response.status === 401 && !url.startsWith("/api/auth/")) {
+    state.admin.authorized = false;
+    renderAdminButton();
+    const authorized = await requestAdminAccess();
+    if (!authorized) throw new Error("已取消管理员验证。");
+    response = await fetch(url, options);
+  }
   if (!response.ok) {
     let message = `请求失败（${response.status}）`;
     try {
@@ -55,6 +71,46 @@ async function request(url, options) {
     throw new Error(message);
   }
   return response.status === 204 ? null : response.json();
+}
+
+function renderAdminButton() {
+  const button = document.querySelector("#admin-button");
+  button.textContent = state.admin.authorized ? "家长设置 · 已解锁" : "家长设置";
+  button.classList.toggle("unlocked", state.admin.authorized);
+}
+
+function requestAdminAccess() {
+  if (state.admin.authorized) return Promise.resolve(true);
+  if (adminPromptPromise) return adminPromptPromise;
+
+  adminPromptMode = state.admin.configured ? "login" : "setup";
+  document.querySelector("#admin-password-title").textContent =
+    adminPromptMode === "setup" ? "设置管理员密码" : "家长验证";
+  document.querySelector("#admin-password-description").textContent =
+    adminPromptMode === "setup"
+      ? "首次使用请设置管理员密码。密码至少 8 个字符，请妥善保管。"
+      : "输入管理员密码后才能发布通知或修改班级名单。";
+  document.querySelector("#admin-password-input").autocomplete =
+    adminPromptMode === "setup" ? "new-password" : "current-password";
+  document.querySelector("#admin-password-submit").innerHTML =
+    adminPromptMode === "setup" ? "设置并解锁 <span>↗</span>" : "验证密码 <span>↗</span>";
+  document.querySelector("#admin-password-error").textContent = "";
+  adminPasswordForm.reset();
+  adminPasswordDialog.showModal();
+  document.querySelector("#admin-password-input").focus();
+
+  adminPromptPromise = new Promise((resolve) => {
+    adminPromptResolver = resolve;
+  });
+  return adminPromptPromise;
+}
+
+function finishAdminPrompt(authorized, closeDialog = true) {
+  const resolve = adminPromptResolver;
+  adminPromptResolver = null;
+  adminPromptPromise = null;
+  if (closeDialog && adminPasswordDialog.open) adminPasswordDialog.close();
+  resolve?.(authorized);
 }
 
 function getSubject(subjectId) {
@@ -639,10 +695,11 @@ function setDate() {
 async function initialize() {
   setDate();
   try {
-    const [subjects, notices, students] = await Promise.all([
+    const [subjects, notices, students, authStatus] = await Promise.all([
       request("/api/subjects"),
       request("/api/notices"),
-      request("/api/students")
+      request("/api/students"),
+      request("/api/auth/status")
     ]);
     if (!Array.isArray(subjects) || subjects.length !== 7 || !Array.isArray(notices) || !Array.isArray(students)) {
       throw new Error("通知栏数据格式不正确");
@@ -650,6 +707,8 @@ async function initialize() {
     state.subjects = subjects;
     state.notices = notices;
     state.students = students;
+    state.admin = authStatus;
+    renderAdminButton();
     renderNavigation();
     renderStudents();
     renderNotices();
@@ -746,6 +805,97 @@ confirmDialog.addEventListener("close", () => {
   resolver(false);
 });
 document.querySelector("#alarm-close").addEventListener("click", () => alarmDialog.close());
+document.querySelector("#admin-button").addEventListener("click", async () => {
+  if (!state.admin.authorized) {
+    await requestAdminAccess();
+    return;
+  }
+  adminSettingsDialog.showModal();
+});
+document.querySelector("#admin-password-close").addEventListener("click", () => adminPasswordDialog.close());
+document.querySelector("#admin-password-cancel").addEventListener("click", () => adminPasswordDialog.close());
+adminPasswordDialog.addEventListener("close", () => finishAdminPrompt(false, false));
+adminPasswordForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submitButton = document.querySelector("#admin-password-submit");
+  const error = document.querySelector("#admin-password-error");
+  const password = new FormData(adminPasswordForm).get("password");
+  error.textContent = "";
+  submitButton.disabled = true;
+  try {
+    const endpoint = adminPromptMode === "setup" ? "/api/auth/setup" : "/api/auth/login";
+    await request(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password })
+    });
+    state.admin = { configured: true, authorized: true };
+    renderAdminButton();
+    finishAdminPrompt(true);
+  } catch (requestError) {
+    error.textContent = requestError.message;
+  } finally {
+    submitButton.disabled = false;
+  }
+});
+document.querySelector("#admin-settings-close").addEventListener("click", () => adminSettingsDialog.close());
+document.querySelector("#change-password-button").addEventListener("click", () => {
+  adminSettingsDialog.close();
+  document.querySelector("#change-password-error").textContent = "";
+  changePasswordForm.reset();
+  changePasswordDialog.showModal();
+  document.querySelector("#current-password-input").focus();
+});
+document.querySelector("#lock-admin-button").addEventListener("click", async () => {
+  try {
+    await request("/api/auth/logout", { method: "POST" });
+    state.admin.authorized = false;
+    renderAdminButton();
+    adminSettingsDialog.close();
+    showToast("管理员功能已锁定");
+  } catch (error) {
+    showToast(error.message);
+  }
+});
+document.querySelector("#change-password-close").addEventListener("click", () => changePasswordDialog.close());
+document.querySelector("#change-password-cancel").addEventListener("click", () => changePasswordDialog.close());
+changePasswordForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const formError = document.querySelector("#change-password-error");
+  const submitButton = changePasswordForm.querySelector(".submit-button");
+  const formData = new FormData(changePasswordForm);
+  const currentPassword = formData.get("currentPassword");
+  const newPassword = formData.get("newPassword");
+  if (newPassword !== document.querySelector("#confirm-password-input").value) {
+    formError.textContent = "两次输入的新密码不一致。";
+    return;
+  }
+
+  formError.textContent = "";
+  submitButton.disabled = true;
+  try {
+    await request("/api/auth/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+    changePasswordForm.reset();
+    changePasswordDialog.close();
+    state.admin = { configured: true, authorized: true };
+    renderAdminButton();
+    showToast("管理员密码已更新");
+  } catch (error) {
+    formError.textContent = error.message;
+  } finally {
+    submitButton.disabled = false;
+  }
+});
+changePasswordDialog.addEventListener("click", (event) => {
+  if (event.target === changePasswordDialog) changePasswordDialog.close();
+});
+adminSettingsDialog.addEventListener("click", (event) => {
+  if (event.target === adminSettingsDialog) adminSettingsDialog.close();
+});
 document.querySelector("#alarm-settings-button").addEventListener("click", openAlarmSettings);
 document.querySelector("#alarm-settings-close").addEventListener("click", () => alarmSettingsDialog.close());
 document.querySelector("#alarm-add-button").addEventListener("click", openAddAlarm);
