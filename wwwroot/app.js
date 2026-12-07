@@ -79,8 +79,8 @@ function renderAdminButton() {
   button.classList.toggle("unlocked", state.admin.authorized);
 }
 
-function requestAdminAccess() {
-  if (state.admin.authorized) return Promise.resolve(true);
+function requestAdminAccess(force = false) {
+  if (state.admin.authorized && !force) return Promise.resolve(true);
   if (adminPromptPromise) return adminPromptPromise;
 
   adminPromptMode = state.admin.configured ? "login" : "setup";
@@ -442,32 +442,45 @@ function resolveConfirm(value) {
   if (resolver) resolver(value);
 }
 
-// 定时语音提醒：默认沿用周一/二/四 21:52、周三/五 20:02，可在「定时提醒」里增删。
+// 提醒规则保存在服务端，程序即使在没有浏览器页面时也能到点播报并打开主窗口。
 const ALARM_STORAGE_KEY = "srbf-alarm-rules-v1";
 const WEEK_DAY_NAMES = ["日", "一", "二", "三", "四", "五", "六"];
-const DEFAULT_ALARM_RULES = [
-  { id: "default-2152", time: "21:52", days: [1, 2, 4] },
-  { id: "default-2002", time: "20:02", days: [3, 5] }
-];
-let alarmRules = loadAlarmRules();
+let alarmRules = [];
 let alarmDeleteMode = false;
 let addAlarmDays = new Set([1, 2, 3, 4, 5]);
-let lastAlarmKey = "";
 
-function loadAlarmRules() {
+function readLegacyAlarmRules() {
   try {
     const saved = JSON.parse(localStorage.getItem(ALARM_STORAGE_KEY) || "null");
-    if (Array.isArray(saved)) {
-      return saved.filter((rule) => /^\d{2}:\d{2}$/.test(rule.time) && Array.isArray(rule.days));
-    }
+    return Array.isArray(saved)
+      ? saved.filter((rule) => /^\d{2}:\d{2}$/.test(rule.time) && Array.isArray(rule.days))
+      : [];
   } catch (error) {
-    console.error("Could not read alarm rules.", error);
+    console.error("Could not read legacy alarm rules.", error);
+    return [];
   }
-  return DEFAULT_ALARM_RULES.map((rule) => ({ ...rule, days: [...rule.days] }));
 }
 
-function saveAlarmRules() {
-  localStorage.setItem(ALARM_STORAGE_KEY, JSON.stringify(alarmRules));
+async function loadAlarmRules() {
+  let rules = await request("/api/alarms");
+  const legacyRules = readLegacyAlarmRules();
+  for (const rule of legacyRules) {
+    const days = [...new Set(rule.days)].sort((a, b) => a - b);
+    const exists = rules.some((item) => item.time === rule.time
+      && [...item.days].sort((a, b) => a - b).join(",") === days.join(","));
+    if (!exists) {
+      await request("/api/alarms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ time: rule.time, days })
+      });
+    }
+  }
+  if (legacyRules.length > 0) {
+    localStorage.removeItem(ALARM_STORAGE_KEY);
+    rules = await request("/api/alarms");
+  }
+  alarmRules = rules;
 }
 
 function formatAlarmDays(days) {
@@ -524,12 +537,16 @@ function renderAlarmRules() {
         remove.className = "alarm-rule-remove";
         remove.textContent = "×";
         remove.setAttribute("aria-label", `删除 ${rule.time} 的提醒`);
-        remove.addEventListener("click", () => {
-          alarmRules = alarmRules.filter((item) => item.id !== rule.id);
-          if (alarmRules.length === 0) alarmDeleteMode = false;
-          saveAlarmRules();
-          renderAlarmRules();
-          showToast(`已删除 ${rule.time} 的提醒`);
+        remove.addEventListener("click", async () => {
+          try {
+            await request(`/api/alarms/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
+            alarmRules = alarmRules.filter((item) => item.id !== rule.id);
+            if (alarmRules.length === 0) alarmDeleteMode = false;
+            renderAlarmRules();
+            showToast(`已删除 ${rule.time} 的提醒`);
+          } catch (error) {
+            showToast(error.message);
+          }
         });
         row.append(remove);
       }
@@ -542,7 +559,13 @@ function renderAlarmRules() {
   deleteButton.disabled = alarmRules.length === 0 && !alarmDeleteMode;
 }
 
-function openAlarmSettings() {
+async function openAlarmSettings() {
+  try {
+    await loadAlarmRules();
+  } catch (error) {
+    showToast(error.message);
+    return;
+  }
   alarmDeleteMode = false;
   renderAlarmRules();
   alarmSettingsDialog.showModal();
@@ -562,7 +585,7 @@ function renderAddAlarmDays() {
   });
 }
 
-function saveAddAlarm() {
+async function saveAddAlarm() {
   const time = document.querySelector("#alarm-time-input").value;
   const error = document.querySelector("#add-alarm-error");
   if (!time) {
@@ -579,16 +602,20 @@ function saveAddAlarm() {
     error.textContent = "这个提醒已经存在了。";
     return;
   }
-  alarmRules.push({
-    id: globalThis.crypto?.randomUUID?.() || `alarm-${Date.now()}`,
-    time,
-    days: [...addAlarmDays]
-  });
-  saveAlarmRules();
-  addAlarmDialog.close();
-  alarmDeleteMode = false;
-  renderAlarmRules();
-  showToast(`已添加 ${time} 的提醒`);
+  try {
+    const rule = await request("/api/alarms", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ time, days: [...addAlarmDays] })
+    });
+    alarmRules.push(rule);
+    addAlarmDialog.close();
+    alarmDeleteMode = false;
+    renderAlarmRules();
+    showToast(`已添加 ${time} 的提醒`);
+  } catch (requestError) {
+    error.textContent = requestError.message;
+  }
 }
 
 function getUnfinishedStudents() {
@@ -599,87 +626,30 @@ function getUnfinishedStudents() {
   return [...names];
 }
 
-function pickChineseVoice(voices) {
-  return voices.find((voice) => /^zh/i.test(voice.lang) && /Yunxi|Yunjian|Kangkang|male/i.test(voice.name))
-    || voices.find((voice) => /^zh/i.test(voice.lang))
-    || null;
-}
-
-function loadSpeechVoices() {
-  return new Promise((resolve) => {
-    const voices = window.speechSynthesis.getVoices();
-    if (voices.length > 0) {
-      resolve(voices);
-      return;
-    }
-    const timer = setTimeout(() => resolve(window.speechSynthesis.getVoices()), 1000);
-    window.speechSynthesis.addEventListener("voiceschanged", () => {
-      clearTimeout(timer);
-      resolve(window.speechSynthesis.getVoices());
-    }, { once: true });
-  });
-}
-
-async function speakReminder(text, notify = false) {
-  if (!("speechSynthesis" in window)) {
-    console.error("Speech synthesis is not supported in this browser.");
-    if (notify) showToast("当前浏览器不支持语音播报，请使用 Edge 或 Chrome");
-    return;
-  }
-  const voices = await loadSpeechVoices();
-  console.info(`Speech voices available: ${voices.length}`);
-  window.speechSynthesis.cancel();
-  window.speechSynthesis.resume();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "zh-CN";
-  const voice = pickChineseVoice(voices);
-  if (voice) {
-    utterance.voice = voice;
-    console.info(`Speech voice: ${voice.name} (${voice.lang})`);
-  } else {
-    console.warn("No Chinese voice found; using the browser default voice.");
-  }
-  utterance.rate = 0.92;
-  utterance.pitch = 0.9;
-  utterance.volume = 1;
-  utterance.onstart = () => {
-    console.info("Speech started.");
-    if (notify) showToast("正在播报；若没声音，请检查系统音量和浏览器标签页是否静音");
-  };
-  utterance.onend = () => console.info("Speech ended.");
-  utterance.onerror = (event) => {
-    console.error(`Speech failed: ${event.error}`);
-    if (notify) showToast(`语音播报失败：${event.error}`);
-  };
-  window.speechSynthesis.speak(utterance);
-  if (notify && voices.length === 0) {
-    showToast("没有检测到语音包，请检查系统中文语音是否安装");
-  }
-}
-
 function showAlarm(names) {
   const list = document.querySelector("#alarm-names");
-  list.replaceChildren(...names.map((name) => {
-    const item = document.createElement("span");
-    item.className = "alarm-name";
-    item.textContent = name;
-    return item;
-  }));
+  if (names.length === 0) {
+    const empty = document.createElement("span");
+    empty.className = "alarm-name";
+    empty.textContent = "当前没有未完成改错的同学";
+    list.replaceChildren(empty);
+  } else {
+    list.replaceChildren(...names.map((name) => {
+      const item = document.createElement("span");
+      item.className = "alarm-name";
+      item.textContent = name;
+      return item;
+    }));
+  }
   if (!alarmDialog.open) alarmDialog.showModal();
 }
 
-function checkAlarm() {
-  const now = new Date();
-  const time = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
-  const rule = alarmRules.find((item) => item.days.includes(now.getDay()) && item.time === time);
-  if (!rule) return;
-  const key = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${rule.id}`;
-  if (key === lastAlarmKey) return;
-  lastAlarmKey = key;
-  const names = getUnfinishedStudents();
-  if (names.length === 0) return;
-  speakReminder("请未完成改错的同学尽快完成，完成后尽快找老师。");
-  showAlarm(names);
+function showRequestedAlarm() {
+  const url = new URL(window.location.href);
+  if (!url.searchParams.has("reminder")) return;
+  showAlarm(getUnfinishedStudents());
+  url.searchParams.delete("reminder");
+  window.history.replaceState({}, "", url);
 }
 
 function setDate() {
@@ -712,7 +682,7 @@ async function initialize() {
     renderNavigation();
     renderStudents();
     renderNotices();
-    checkAlarm();
+    showRequestedAlarm();
   } catch (error) {
     console.error(error);
     document.querySelector("#error-state").hidden = false;
@@ -756,6 +726,7 @@ noticeList.addEventListener("click", async (event) => {
     cancelText: "取消"
   });
   if (!confirmed) return;
+  if (!await requestAdminAccess(true)) return;
   button.disabled = true;
   try {
     await request(`/api/notices/${encodeURIComponent(notice.id)}`, { method: "DELETE" });
@@ -899,8 +870,13 @@ adminSettingsDialog.addEventListener("click", (event) => {
 document.querySelector("#alarm-settings-button").addEventListener("click", openAlarmSettings);
 document.querySelector("#alarm-settings-close").addEventListener("click", () => alarmSettingsDialog.close());
 document.querySelector("#alarm-add-button").addEventListener("click", openAddAlarm);
-document.querySelector("#alarm-preview-button").addEventListener("click", () => {
-  speakReminder("请未完成改错的同学尽快完成，完成后尽快找老师。", true);
+document.querySelector("#alarm-preview-button").addEventListener("click", async () => {
+  try {
+    await request("/api/alarms/preview", { method: "POST" });
+    showToast("正在通过系统语音播报，请检查系统音量");
+  } catch (error) {
+    showToast(error.message);
+  }
 });
 document.querySelector("#alarm-delete-mode").addEventListener("click", () => {
   alarmDeleteMode = !alarmDeleteMode;
@@ -1014,6 +990,7 @@ noticeForm.addEventListener("submit", async (event) => {
     kind: state.selectedKind,
     content: formData.get("content")
   };
+  if (!await requestAdminAccess(true)) return;
   submitButton.disabled = true;
   try {
     const notice = await request("/api/notices", {
@@ -1050,5 +1027,4 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-setInterval(checkAlarm, 15000);
 initialize();

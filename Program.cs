@@ -5,6 +5,9 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Runtime.InteropServices;
+using Drawing = System.Drawing;
+using Forms = System.Windows.Forms;
 
 var builder = WebApplication.CreateBuilder(args);
 // 默认会向 Windows 事件日志写日志，普通权限下会被拒绝，进而把真正的错误掩盖掉。
@@ -33,6 +36,7 @@ var dataDirectory = ResolveDataDirectory();
 var adminSecurity = new AdminSecurity(Path.Combine(dataDirectory, "admin-password.json"));
 var noticeStore = new NoticeStore(Path.Combine(dataDirectory, "notices.json"));
 var studentStore = new StudentStore(Path.Combine(dataDirectory, "students.json"));
+var alarmStore = new AlarmStore(Path.Combine(dataDirectory, "alarms.json"));
 
 app.MapGet("/", () => Results.Content(indexHtml, "text/html; charset=utf-8"));
 app.MapGet("/index.html", () => Results.Content(indexHtml, "text/html; charset=utf-8"));
@@ -179,22 +183,64 @@ app.MapDelete("/api/notices/{id:guid}", async (Guid id, CancellationToken cancel
         ? Results.NoContent()
         : Results.NotFound(new { message = "这条通知已不存在。" }))
     .AddEndpointFilter(AdminAuthorizationFilter.Create(adminSecurity));
+app.MapGet("/api/alarms", async (CancellationToken cancellationToken) =>
+    Results.Ok(await alarmStore.GetAllAsync(cancellationToken)));
+app.MapPost("/api/alarms", async (AlarmRuleInput request, CancellationToken cancellationToken) =>
+{
+    if (!DateTime.TryParseExact(request.Time, "HH:mm", null, System.Globalization.DateTimeStyles.None, out _))
+    {
+        return Results.BadRequest(new { message = "提醒时间格式不正确。" });
+    }
+
+    var days = (request.Days ?? []).Distinct().Order().ToArray();
+    if (days.Length == 0 || days.Any(day => day is < 0 or > 6))
+    {
+        return Results.BadRequest(new { message = "请至少选择一个星期。" });
+    }
+
+    var rule = new AlarmRule
+    {
+        Id = Guid.NewGuid().ToString("N"),
+        Time = request.Time!,
+        Days = [.. days]
+    };
+    return await alarmStore.AddAsync(rule, cancellationToken)
+        ? Results.Created($"/api/alarms/{rule.Id}", rule)
+        : Results.Conflict(new { message = "这个提醒已经存在了。" });
+});
+app.MapDelete("/api/alarms/{id}", async (string id, CancellationToken cancellationToken) =>
+    await alarmStore.DeleteAsync(id, cancellationToken)
+        ? Results.NoContent()
+        : Results.NotFound(new { message = "这个提醒已不存在。" }));
+app.MapPost("/api/alarms/preview", async () =>
+    await VoiceReminder.SpeakAsync(ReminderScheduler.ReminderText)
+        ? Results.Ok(new { playing = true })
+        : Results.Json(new { message = "系统语音播报失败，请检查中文语音和声音输出设备。" }, statusCode: 500));
 app.MapFallback(() => Results.Content(indexHtml, "text/html; charset=utf-8"));
 
+var reminderScheduler = new ReminderScheduler(alarmStore);
+var trayIcon = new TrayIconService();
 app.Lifetime.ApplicationStarted.Register(() =>
 {
-    if (string.Equals(builder.Configuration["OpenBrowser"], "false", StringComparison.OrdinalIgnoreCase))
+    var addresses = app.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
+        .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()?.Addresses;
+    var address = addresses?.FirstOrDefault();
+    if (address is null)
     {
         return;
     }
 
-    var addresses = app.Services.GetRequiredService<Microsoft.AspNetCore.Hosting.Server.IServer>()
-        .Features.Get<Microsoft.AspNetCore.Hosting.Server.Features.IServerAddressesFeature>()?.Addresses;
-    var address = addresses?.FirstOrDefault();
-    if (address is not null)
+    reminderScheduler.Start(address);
+    trayIcon.Start(address, app.Lifetime.StopApplication);
+    if (!string.Equals(builder.Configuration["OpenBrowser"], "false", StringComparison.OrdinalIgnoreCase))
     {
-        Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+        BrowserLauncher.Open(address);
     }
+});
+app.Lifetime.ApplicationStopped.Register(() =>
+{
+    reminderScheduler.Dispose();
+    trayIcon.Dispose();
 });
 
 app.Run();
@@ -236,6 +282,249 @@ static bool CanWrite(string probePath)
     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
     {
         return false;
+    }
+}
+
+internal static class BrowserLauncher
+{
+    public static void Open(string address) =>
+        Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
+}
+
+internal static class VoiceReminder
+{
+    // 使用 Windows 系统语音直接输出到声卡，不依赖浏览器是否打开或是否允许自动播放。
+    public static Task<bool> SpeakAsync(string text) => Task.Run(() =>
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            return false;
+        }
+
+        object? voice = null;
+        try
+        {
+            var voiceType = Type.GetTypeFromProgID("SAPI.SpVoice")
+                ?? throw new InvalidOperationException("系统语音组件不可用。");
+            voice = Activator.CreateInstance(voiceType);
+            voiceType.InvokeMember("Speak", BindingFlags.InvokeMethod, null, voice, [text]);
+            return true;
+        }
+        catch (Exception exception)
+        {
+            Console.Error.WriteLine($"语音播报失败：{exception.Message}");
+            return false;
+        }
+        finally
+        {
+            if (voice is not null && Marshal.IsComObject(voice))
+            {
+                Marshal.FinalReleaseComObject(voice);
+            }
+        }
+    });
+}
+
+internal sealed class TrayIconService : IDisposable
+{
+    private Thread? _thread;
+    private Forms.NotifyIcon? _icon;
+
+    public void Start(string address, Action exit)
+    {
+        if (_thread is not null)
+        {
+            return;
+        }
+
+        _thread = new Thread(() => Run(address, exit))
+        {
+            IsBackground = true,
+            Name = "SetRightBlackboardFreeTray"
+        };
+        _thread.SetApartmentState(ApartmentState.STA);
+        _thread.Start();
+    }
+
+    private void Run(string address, Action exit)
+    {
+        using var menu = new Forms.ContextMenuStrip();
+        menu.Items.Add("打开通知栏", null, (_, _) => BrowserLauncher.Open(address));
+        menu.Items.Add("退出", null, (_, _) =>
+        {
+            Dispose();
+            exit();
+        });
+        _icon = new Forms.NotifyIcon
+        {
+            Icon = Drawing.SystemIcons.Information,
+            Text = "拾光 · 班级通知栏",
+            Visible = true,
+            ContextMenuStrip = menu
+        };
+        _icon.MouseClick += (_, eventArgs) =>
+        {
+            if (eventArgs.Button == Forms.MouseButtons.Left)
+            {
+                BrowserLauncher.Open(address);
+            }
+        };
+        Forms.Application.Run();
+    }
+
+    public void Dispose()
+    {
+        if (_icon is null)
+        {
+            return;
+        }
+
+        _icon.Visible = false;
+        _icon.Dispose();
+        _icon = null;
+        Forms.Application.ExitThread();
+    }
+}
+
+internal sealed record AlarmRule
+{
+    public string Id { get; init; } = "";
+    public string Time { get; init; } = "";
+    public List<int> Days { get; init; } = [];
+}
+
+internal sealed record AlarmRuleInput(string? Time, int[]? Days);
+
+internal sealed class AlarmStore(string filePath)
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        WriteIndented = true
+    };
+    private readonly SemaphoreSlim _gate = new(1, 1);
+
+    public async Task<IReadOnlyList<AlarmRule>> GetAllAsync(CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            return await ReadAsync(cancellationToken);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> AddAsync(AlarmRule rule, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var rules = await ReadAsync(cancellationToken);
+            if (rules.Any(item => item.Time == rule.Time && item.Days.Order().SequenceEqual(rule.Days.Order())))
+            {
+                return false;
+            }
+
+            rules.Add(rule);
+            await JsonFile.WriteAllAsync(filePath, rules, JsonOptions, cancellationToken);
+            return true;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<bool> DeleteAsync(string id, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            var rules = await ReadAsync(cancellationToken);
+            var removed = rules.RemoveAll(rule => rule.Id == id) > 0;
+            if (removed)
+            {
+                await JsonFile.WriteAllAsync(filePath, rules, JsonOptions, cancellationToken);
+            }
+
+            return removed;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private async Task<List<AlarmRule>> ReadAsync(CancellationToken cancellationToken)
+    {
+        if (!File.Exists(filePath))
+        {
+            return
+            [
+                new AlarmRule { Id = "default-2152", Time = "21:52", Days = [1, 2, 4] },
+                new AlarmRule { Id = "default-2002", Time = "20:02", Days = [3, 5] }
+            ];
+        }
+
+        await using var stream = File.OpenRead(filePath);
+        return await JsonSerializer.DeserializeAsync<List<AlarmRule>>(stream, JsonOptions, cancellationToken)
+            ?? [];
+    }
+}
+
+internal sealed class ReminderScheduler(AlarmStore alarmStore) : IDisposable
+{
+    public const string ReminderText = "请未完成改错的同学尽快完成，完成后尽快找老师。";
+
+    private readonly CancellationTokenSource _cancellation = new();
+    private string? _baseAddress;
+    private string? _lastTriggeredMinute;
+
+    public void Start(string baseAddress)
+    {
+        _baseAddress = baseAddress.TrimEnd('/');
+        _ = RunAsync(_cancellation.Token);
+    }
+
+    public void Dispose()
+    {
+        _cancellation.Cancel();
+        _cancellation.Dispose();
+    }
+
+    private async Task RunAsync(CancellationToken cancellationToken)
+    {
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                var now = DateTime.Now;
+                var minuteKey = now.ToString("yyyy-MM-dd HH:mm");
+                var time = now.ToString("HH:mm");
+                var rules = await alarmStore.GetAllAsync(cancellationToken);
+                var due = rules.Any(rule => rule.Time == time && rule.Days.Contains((int)now.DayOfWeek));
+                if (due && minuteKey != _lastTriggeredMinute)
+                {
+                    _lastTriggeredMinute = minuteKey;
+                    Console.WriteLine($"定时提醒已触发：{minuteKey}");
+                    _ = VoiceReminder.SpeakAsync(ReminderText);
+                    BrowserLauncher.Open($"{_baseAddress}/?reminder={Uri.EscapeDataString(minuteKey)}");
+                }
+
+                await Task.Delay(1000, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception exception)
+            {
+                Console.Error.WriteLine($"定时提醒检查失败：{exception.Message}");
+                await Task.Delay(1000, cancellationToken);
+            }
+        }
     }
 }
 
