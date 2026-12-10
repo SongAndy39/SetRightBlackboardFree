@@ -53,13 +53,16 @@ dotnet publish -c Release -r win-x64 --self-contained true -p:DebugType=None -p:
 - 新增姓名保存在本机；直接发布名单外姓名的通知时也会自动保存
 - 搜索通知内容、同学姓名或学科
 - 永久删除通知前会再次确认
+- 按星期和时间设置定时语音提醒；删除提醒前会再次确认
 
 通知与同学名单会保留在本机：
 
 - macOS：`~/Library/Application Support/SetRightBlackboardFree/`
 - Windows：`%LOCALAPPDATA%\SetRightBlackboardFree\`
 
-目录中以 `notices.json`、`students.json` 和 `admin-password.json` 保存通知、名单及密码校验数据。
+目录中以 `notices.json`、`students.json`、`alarms.json` 和 `admin-password.json` 保存通知、名单、提醒和密码校验数据。
+
+首次使用不会预设提醒时间。请在页面中打开“定时提醒”并添加时间点；提醒由应用程序在后台检查，因此可以关闭浏览器，但不能退出应用程序或关闭电脑。Windows 语音播报使用系统语音服务。
 
 ## 家长密码保护
 

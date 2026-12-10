@@ -204,9 +204,13 @@ app.MapPost("/api/alarms", async (AlarmRuleInput request, CancellationToken canc
         Time = request.Time!,
         Days = [.. days]
     };
-    return await alarmStore.AddAsync(rule, cancellationToken)
-        ? Results.Created($"/api/alarms/{rule.Id}", rule)
-        : Results.Conflict(new { message = "这个提醒已经存在了。" });
+    var result = await alarmStore.AddAsync(rule, cancellationToken);
+    return result switch
+    {
+        AlarmAddResult.Added => Results.Created($"/api/alarms/{rule.Id}", rule),
+        AlarmAddResult.OverlappingDays => Results.Conflict(new { message = "这个时间点的部分星期已经设置过提醒了。" }),
+        _ => Results.Conflict(new { message = "这个提醒已经存在了。" })
+    };
 });
 app.MapDelete("/api/alarms/{id}", async (string id, CancellationToken cancellationToken) =>
     await alarmStore.DeleteAsync(id, cancellationToken)
@@ -395,6 +399,13 @@ internal sealed record AlarmRule
 
 internal sealed record AlarmRuleInput(string? Time, int[]? Days);
 
+internal enum AlarmAddResult
+{
+    Added,
+    Duplicate,
+    OverlappingDays
+}
+
 internal sealed class AlarmStore(string filePath)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -416,20 +427,26 @@ internal sealed class AlarmStore(string filePath)
         }
     }
 
-    public async Task<bool> AddAsync(AlarmRule rule, CancellationToken cancellationToken)
+    public async Task<AlarmAddResult> AddAsync(AlarmRule rule, CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
         {
             var rules = await ReadAsync(cancellationToken);
-            if (rules.Any(item => item.Time == rule.Time && item.Days.Order().SequenceEqual(rule.Days.Order())))
+            var sameTimeRules = rules.Where(item => item.Time == rule.Time).ToArray();
+            if (sameTimeRules.Any(item => item.Days.Order().SequenceEqual(rule.Days.Order())))
             {
-                return false;
+                return AlarmAddResult.Duplicate;
+            }
+
+            if (sameTimeRules.Any(item => item.Days.Intersect(rule.Days).Any()))
+            {
+                return AlarmAddResult.OverlappingDays;
             }
 
             rules.Add(rule);
             await JsonFile.WriteAllAsync(filePath, rules, JsonOptions, cancellationToken);
-            return true;
+            return AlarmAddResult.Added;
         }
         finally
         {
@@ -461,11 +478,7 @@ internal sealed class AlarmStore(string filePath)
     {
         if (!File.Exists(filePath))
         {
-            return
-            [
-                new AlarmRule { Id = "default-2152", Time = "21:52", Days = [1, 2, 4] },
-                new AlarmRule { Id = "default-2002", Time = "20:02", Days = [3, 5] }
-            ];
+            return [];
         }
 
         await using var stream = File.OpenRead(filePath);

@@ -538,6 +538,14 @@ function renderAlarmRules() {
         remove.textContent = "×";
         remove.setAttribute("aria-label", `删除 ${rule.time} 的提醒`);
         remove.addEventListener("click", async () => {
+          const confirmed = await askConfirm({
+            title: "删除这个提醒？",
+            message: `确定删除 ${rule.time}（${formatAlarmDays(rule.days)}）的定时提醒吗？`,
+            okText: "确认删除",
+            cancelText: "保留"
+          });
+          if (!confirmed) return;
+          remove.disabled = true;
           try {
             await request(`/api/alarms/${encodeURIComponent(rule.id)}`, { method: "DELETE" });
             alarmRules = alarmRules.filter((item) => item.id !== rule.id);
@@ -545,6 +553,7 @@ function renderAlarmRules() {
             renderAlarmRules();
             showToast(`已删除 ${rule.time} 的提醒`);
           } catch (error) {
+            remove.disabled = false;
             showToast(error.message);
           }
         });
@@ -596,12 +605,20 @@ async function saveAddAlarm() {
     error.textContent = "请至少选择一个星期。";
     return;
   }
-  const duplicate = alarmRules.some((rule) => rule.time === time
-    && [...rule.days].sort().join(",") === [...addAlarmDays].sort().join(","));
+  const sameTimeRules = alarmRules.filter((rule) => rule.time === time);
+  const duplicate = sameTimeRules.some((rule) =>
+    [...rule.days].sort().join(",") === [...addAlarmDays].sort().join(","));
   if (duplicate) {
     error.textContent = "这个提醒已经存在了。";
     return;
   }
+  if (sameTimeRules.some((rule) => rule.days.some((day) => addAlarmDays.has(day)))) {
+    error.textContent = "这个时间点的部分星期已经设置过提醒了。";
+    return;
+  }
+  const saveButton = document.querySelector("#add-alarm-confirm");
+  if (saveButton.disabled) return;
+  saveButton.disabled = true;
   try {
     const rule = await request("/api/alarms", {
       method: "POST",
@@ -615,6 +632,8 @@ async function saveAddAlarm() {
     showToast(`已添加 ${time} 的提醒`);
   } catch (requestError) {
     error.textContent = requestError.message;
+  } finally {
+    saveButton.disabled = false;
   }
 }
 
